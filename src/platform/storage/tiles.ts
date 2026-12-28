@@ -2,6 +2,7 @@ import { storageCatalog } from './catalog';
 const policy = storageCatalog.tiles;
 
 export type TileCacheKind = 'dem' | 'sat';
+type PruneReason = 'count' | 'quota';
 
 function buildCacheUrl(kind: TileCacheKind, z: number, x: number, y: number): string {
   const layer = kind === 'sat' ? 'sat-native' : kind;
@@ -13,7 +14,8 @@ export class TileDiskCache {
   private disabled = false;
   private clearing: Promise<boolean> | null = null;
   private writesSincePrune = 0;
-  private pruning = false;
+  private activePrune: PruneReason | null = null;
+  private evictionVersion = 0;
 
   private async open(): Promise<Cache | null> {
     try {
@@ -99,6 +101,7 @@ export class TileDiskCache {
     const cache = await this.getCache();
     if (!cache) return;
     const url = buildCacheUrl(kind, z, x, y);
+    const evictionVersion = this.evictionVersion;
     try {
       const response = new Response(blob, {
         headers: {
@@ -108,29 +111,36 @@ export class TileDiskCache {
       });
       await cache.put(url, response);
       this.writesSincePrune += 1;
-      if (this.writesSincePrune >= policy.pruneInterval && !this.pruning) {
+      if (this.writesSincePrune >= policy.pruneInterval && !this.activePrune) {
         this.writesSincePrune = 0;
-        await this.pruneExcessEntries(cache);
+        await this.pruneExcessEntries(cache, 'count');
       }
-    } catch {}
+    } catch (error) {
+      if (this.evictionVersion !== evictionVersion) return;
+      if (!(error instanceof DOMException && error.name === 'QuotaExceededError')) return;
+      if (this.activePrune) this.activePrune = 'quota';
+      else await this.pruneExcessEntries(cache, 'quota');
+    }
   }
 
-  private async pruneExcessEntries(cache: Cache): Promise<void> {
-    this.pruning = true;
+  private async pruneExcessEntries(cache: Cache, reason: PruneReason): Promise<void> {
+    this.activePrune = reason;
+    let evicted = false;
     try {
       const keys = await cache.keys();
-      if (keys.length <= policy.maxEntries) return;
-      const targetSize = Math.floor(policy.maxEntries * policy.retainFraction);
+      if (this.activePrune !== 'quota' && keys.length <= policy.maxEntries) return;
+      const targetSize = Math.floor(
+        Math.min(keys.length, policy.maxEntries) * policy.retainFraction,
+      );
       const removeCount = keys.length - targetSize;
       for (let i = 0; i < removeCount; i++) {
         const req = keys[i];
-        if (req) {
-          await cache.delete(req);
-        }
+        if (req && (await cache.delete(req))) evicted = true;
       }
     } catch {
     } finally {
-      this.pruning = false;
+      if (evicted) this.evictionVersion++;
+      this.activePrune = null;
     }
   }
 }
